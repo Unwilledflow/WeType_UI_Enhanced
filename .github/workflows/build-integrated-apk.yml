@@ -1,0 +1,113 @@
+name: Build integrated WeType APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Install Android SDK
+        run: sdkmanager 'platforms;android-37' 'build-tools;37.0.0'
+
+      - name: Test and build the release module
+        run: ./gradlew :app:testDebugUnitTest :app:assembleRelease --no-daemon --console=plain
+
+      - name: Build and verify the integrated APK
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ProgressPreference = 'SilentlyContinue'
+          $work = Join-Path $env:RUNNER_TEMP 'wetype-patch'
+          $output = New-Item -Path "$work/out" -ItemType Directory -Force
+          $original = Join-Path $work 'Wetype_4.0.2.60201.1437.apk'
+          $patcher = Join-Path $work 'lspatch.jar'
+          $originalHash = '32f516177ba4a186bcbf925813c0368f80c77f00b3a293c4c2dbd627da561a2a'
+          $sourceUrl = 'https://download.z.weixin.qq.com/app/android/4.0.2/wxkb_1437.apk'
+
+          function Assert-Sha256($path, $expected) {
+            $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) { throw "SHA-256 mismatch for $path`: $actual" }
+          }
+
+          # Official upstream WeType APK, published for 4.0.2.60201.1437.
+          Invoke-WebRequest -Uri $sourceUrl -OutFile $original -MaximumRetryCount 3 -TimeoutSec 180
+          if ((Get-Item -LiteralPath $original).Length -ne 231417263) { throw 'Unexpected upstream APK length' }
+          Assert-Sha256 $original $originalHash
+          $originalSignature = & (Join-Path $env:ANDROID_HOME 'build-tools/37.0.0/apksigner') verify --print-certs $original
+          if ($LASTEXITCODE -ne 0 -or -not ($originalSignature | Select-String '9cff5c72f62319cad7a0b8515f6d788b0b462553f2db6037d4eaddfec1de9205')) {
+            throw 'Upstream APK signature does not match the verified Tencent signer'
+          }
+
+          $sdkTools = Join-Path $env:ANDROID_HOME 'build-tools/37.0.0'
+          $originalBadging = & (Join-Path $sdkTools 'aapt') dump badging $original
+          $originalPackage = $originalBadging | Select-String '^package:'
+          if (-not $originalPackage -or $originalPackage.Line -notmatch "name='com[.]tencent[.]wetype' versionCode='60201' versionName='4[.]0[.]2'") {
+            throw "Unexpected upstream package or version: $originalPackage"
+          }
+
+          Invoke-WebRequest -Uri 'https://github.com/JingMatrix/LSPatch/releases/download/v1.2/lspatch-v1.2-487-release.jar' -OutFile $patcher -MaximumRetryCount 3 -TimeoutSec 120
+          Assert-Sha256 $patcher 'd238fdc414d121b7fa454d8b4ccf420df3a8c97d563761861ff92bd9c5da2165'
+
+          $modules = @(Get-ChildItem -LiteralPath 'app/build/outputs/apk/release' -Filter '*.apk' -File)
+          if ($modules.Count -ne 1) { throw 'Expected exactly one release module APK' }
+          $module = $modules[0].FullName
+          java -jar $patcher -l 0 -o $output.FullName -m $module $original
+
+          $patched = @(Get-ChildItem -LiteralPath $output.FullName -Filter '*.apk' -File)
+          if ($patched.Count -ne 1) { throw "Expected exactly one LSPatch output APK, found $($patched.Count)" }
+          $apk = $patched[0].FullName
+          & (Join-Path $sdkTools 'apksigner') verify --print-certs $apk
+          if ($LASTEXITCODE -ne 0) { throw 'apksigner rejected integrated APK' }
+          $package = & (Join-Path $sdkTools 'aapt') dump badging $apk
+          $packageLine = $package | Select-String '^package:'
+          if (-not $packageLine -or $packageLine.Line -notmatch "name='com[.]tencent[.]wetype' versionCode='60201' versionName='4[.]0[.]2'") {
+            throw "Unexpected integrated package or version: $packageLine"
+          }
+
+          $archive = [IO.Compression.ZipFile]::OpenRead($apk)
+          try {
+            $entries = @{
+              'assets/lspatch/origin.apk' = $originalHash
+              'assets/lspatch/modules/com.xposed.wetypehook.apk' = (Get-FileHash -LiteralPath $module -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+            foreach ($name in $entries.Keys) {
+              $entry = $archive.GetEntry($name)
+              if ($null -eq $entry) { throw "Missing APK entry: $name" }
+              $stream = $entry.Open()
+              try {
+                $embeddedHash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($embeddedHash -ne $entries[$name]) { throw "Embedded APK SHA-256 mismatch: $name" }
+              } finally {
+                $stream.Dispose()
+              }
+            }
+          } finally {
+            $archive.Dispose()
+          }
+          Get-FileHash -LiteralPath $apk -Algorithm SHA256
+
+      - name: Upload integrated APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Wetype-4.0.2.60201.1437-integrated
+          path: ${{ runner.temp }}/wetype-patch/out/*.apk
+          if-no-files-found: error
+          compression-level: 0
